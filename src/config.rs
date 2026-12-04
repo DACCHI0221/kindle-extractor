@@ -229,6 +229,39 @@ pub fn mask_username_for_log(msg: &str) -> String {
     msg.to_string()
 }
 
+pub fn sanitize_log_line_for_file(msg: &str, in_private_key_block: &mut bool) -> String {
+    let trimmed = msg.trim();
+    if trimmed.contains("-----BEGIN RSA PRIVATE KEY-----") {
+        *in_private_key_block = true;
+        return "[REDACTED RSA PRIVATE KEY]".to_string();
+    }
+    if *in_private_key_block {
+        if trimmed.contains("-----END RSA PRIVATE KEY-----") {
+            *in_private_key_block = false;
+        }
+        return "[REDACTED PRIVATE KEY LINE]".to_string();
+    }
+
+    if trimmed.starts_with("Secret tokens:")
+        || trimmed.starts_with("Working secret:")
+        || trimmed.starts_with("Got blob:")
+        || trimmed.contains("QURQVG9rZW5FbmNyeXB0aW9uS2V5")
+    {
+        if let Some((prefix, _)) = trimmed.split_once(':') {
+            return format!("{prefix}: [REDACTED]");
+        }
+        return "[REDACTED KINDLE SECRET]".to_string();
+    }
+
+    let mut masked = mask_username_for_log(msg);
+    if masked.contains("@kindle.com") {
+        if let Some((prefix, _)) = masked.split_once(':') {
+            masked = format!("{prefix}: [REDACTED]@kindle.com");
+        }
+    }
+    masked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +318,32 @@ mod tests {
         let loaded = load_title_cache_from(&cache_path);
         assert_eq!(loaded.get("B0TEST1234").unwrap().translated.as_deref(), Some("테스트"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sanitize_log_line_redacts_secrets() {
+        let mut in_key = false;
+        assert_eq!(
+            sanitize_log_line_for_file("-----BEGIN RSA PRIVATE KEY-----", &mut in_key),
+            "[REDACTED RSA PRIVATE KEY]"
+        );
+        assert!(in_key);
+        assert_eq!(
+            sanitize_log_line_for_file("MIIEpAIBAAKCAQEA...", &mut in_key),
+            "[REDACTED PRIVATE KEY LINE]"
+        );
+        assert_eq!(
+            sanitize_log_line_for_file("-----END RSA PRIVATE KEY-----", &mut in_key),
+            "[REDACTED PRIVATE KEY LINE]"
+        );
+        assert!(!in_key);
+        assert_eq!(
+            sanitize_log_line_for_file("Secret tokens: abc123", &mut in_key),
+            "Secret tokens: [REDACTED]"
+        );
+        assert_eq!(
+            sanitize_log_line_for_file("d56b699830 : user_123@kindle.com", &mut in_key),
+            "d56b699830 : [REDACTED]@kindle.com"
+        );
     }
 }

@@ -3,7 +3,7 @@ use crate::ai::gemini::{
 };
 use crate::config::{
     dedrm_dir, ensure_runtime_dirs, images_folder_dir, load_config, logs_dir,
-    mask_username_for_log, save_config, target_folder_dir, update_title_cache_entries,
+    sanitize_log_line_for_file, save_config, target_folder_dir, update_title_cache_entries,
 };
 use crate::images::extractor::extract_images_batch;
 use crate::kindle::amazon::run_amazon_title_scraper;
@@ -92,6 +92,7 @@ pub struct KindleExtractorApp {
     log_sel_anchor: Option<(usize, usize)>,
     log_sel_head: Option<(usize, usize)>,
     log_selecting: bool,
+    log_in_private_key_block: bool,
 
     // Extract view state
     books: Vec<BookEntry>,
@@ -121,6 +122,7 @@ pub struct KindleExtractorApp {
     new_model_input: String,
     is_verifying_keys: bool,
     is_syncing_models: bool,
+    models_sync_force_reset: bool,
     models_sync_status: Option<Result<String, String>>,
 
     // Updater & Remote Engines
@@ -195,6 +197,7 @@ impl KindleExtractorApp {
             log_sel_anchor: None,
             log_sel_head: None,
             log_selecting: false,
+            log_in_private_key_block: false,
             books: Vec::new(),
             selected_for_conversion: Vec::new(),
             search_query: String::new(),
@@ -218,6 +221,7 @@ impl KindleExtractorApp {
             new_model_input: String::new(),
             is_verifying_keys: false,
             is_syncing_models: false,
+            models_sync_force_reset: false,
             models_sync_status: None,
             is_checking_update: false,
             has_checked_update: false,
@@ -275,7 +279,8 @@ impl KindleExtractorApp {
             .append(true)
             .open(&self.log_file_path)
         {
-            let sanitized = mask_username_for_log(&message);
+            let sanitized =
+                sanitize_log_line_for_file(&message, &mut self.log_in_private_key_block);
             let _ = writeln!(f, "[{now}] {sanitized}");
         }
     }
@@ -586,11 +591,11 @@ impl KindleExtractorApp {
                     let _ = tx.send(WorkerEvent::Log(LogLevel::Error, e));
                 }
             }
-            // Clear busy state via final empty notification handled in poll_events? Let's log completion:
             let _ = tx.send(WorkerEvent::Log(
                 LogLevel::Info,
                 "API 키 유효성 검사가 완료되었습니다.".to_string(),
             ));
+            let _ = tx.send(WorkerEvent::ApiKeyVerificationDone);
             egui_ctx.request_repaint();
         });
     }
@@ -600,6 +605,7 @@ impl KindleExtractorApp {
             return;
         }
         self.is_syncing_models = true;
+        self.models_sync_force_reset = !silent;
         if !silent {
             self.models_sync_status = None;
         }
@@ -709,9 +715,6 @@ impl KindleExtractorApp {
         for ev in drained {
             match ev {
                 WorkerEvent::Log(lvl, msg) => {
-                    if msg.contains("API 키 유효성 검사가 완료되었습니다") {
-                        self.is_verifying_keys = false;
-                    }
                     self.push_log(lvl, msg);
                 }
                 WorkerEvent::ScanFinished(books) => {
@@ -852,16 +855,24 @@ impl KindleExtractorApp {
                         self.push_log(LogLevel::Error, format!("API 키 검증 실패: {e}"));
                     }
                 },
+                WorkerEvent::ApiKeyVerificationDone => {
+                    self.is_verifying_keys = false;
+                }
                 WorkerEvent::RemoteModelsFetched(res) => {
                     self.is_syncing_models = false;
+                    let force_reset =
+                        self.models_sync_force_reset || !self.config.models_custom_override;
+                    self.models_sync_force_reset = false;
                     match res {
                         Ok(items) => {
-                            let force_reset = !self.config.models_custom_override;
                             let merged = merge_remote_model_items(
                                 &self.config.model_items,
                                 items,
                                 force_reset,
                             );
+                            if force_reset {
+                                self.config.models_custom_override = false;
+                            }
                             let active_cnt = merged.iter().filter(|m| m.enabled).count();
                             self.config.model_items = merged;
                             self.persist_config();
@@ -1269,6 +1280,7 @@ impl KindleExtractorApp {
         }
 
         let font = egui::FontId::monospace(11.5);
+        ui.spacing_mut().item_spacing.y = 0.0;
         if self.log_row_heights.len() != self.logs.len() {
             let start_idx = self.log_row_heights.len();
             for entry in &self.logs[start_idx..] {
@@ -1278,9 +1290,30 @@ impl KindleExtractorApp {
             }
         }
 
+        let mut offsets = Vec::with_capacity(self.logs.len() + 1);
+        let mut acc = 0.0_f32;
+        offsets.push(0.0_f32);
+        for &h in &self.log_row_heights {
+            acc += h;
+            offsets.push(acc);
+        }
+
+        let clip_rect = ui.clip_rect();
+        let top_local = (clip_rect.top() - ui.cursor().top() - 40.0).max(0.0);
+        let bot_local = (clip_rect.bottom() - ui.cursor().top() + 40.0).max(top_local);
+
+        let first_vis = offsets.partition_point(|&off| off < top_local).saturating_sub(1);
+        let last_vis_excl = offsets.partition_point(|&off| off <= bot_local).min(self.logs.len());
+
+        let top_skip = offsets[first_vis];
+        if top_skip > 0.0 {
+            ui.allocate_exact_size(Vec2::new(wrap_w, top_skip), Sense::hover());
+        }
+
         let mut vis_galleys: Vec<(usize, Rect, std::sync::Arc<egui::Galley>, Color32)> =
             Vec::new();
-        for (idx, entry) in self.logs.iter().enumerate() {
+        for idx in first_vis..last_vis_excl {
+            let entry = &self.logs[idx];
             let color = match entry.level {
                 LogLevel::Info => TEXT_SECONDARY,
                 LogLevel::Success => SUCCESS,
@@ -1290,14 +1323,17 @@ impl KindleExtractorApp {
             };
             let text = format!("[{}] {}", entry.time, entry.message);
             let galley = ui.painter().layout(text, font.clone(), color, wrap_w);
-            let row_h = galley.size().y + 3.0;
+            let row_h = self.log_row_heights[idx];
             let (rect, _) = ui.allocate_exact_size(Vec2::new(wrap_w, row_h), Sense::hover());
             if ui.is_rect_visible(rect) {
                 vis_galleys.push((idx, rect, galley, color));
             }
         }
 
-        let clip_rect = ui.clip_rect();
+        let bottom_skip = (acc - offsets[last_vis_excl]).max(0.0);
+        if bottom_skip > 0.0 {
+            ui.allocate_exact_size(Vec2::new(wrap_w, bottom_skip), Sense::hover());
+        }
         let pointer_pos = ctx.input(|i| i.pointer.interact_pos());
         let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
         let primary_down = ctx.input(|i| i.pointer.primary_down());
@@ -1424,23 +1460,27 @@ impl KindleExtractorApp {
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
+        let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+
         // Manual Title Edit Modal
         if let Some(mut modal) = self.manual_edit.take() {
-            let mut keep_open = true;
+            let mut keep_open = !esc_pressed;
             let mut save_clicked = false;
             egui::Window::new("제목 직접 수정")
                 .collapsible(false)
                 .resizable(false)
+                .auto_sized()
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(520.0, 210.0))
                 .frame(
                     Frame::new()
                         .fill(BG_CARD)
                         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                         .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(18)),
+                        .inner_margin(Margin::same(16)),
                 )
                 .show(ctx, |ui| {
+                    ui.set_min_width(440.0);
+                    ui.set_max_width(480.0);
                     ui.label(
                         RichText::new("원제")
                             .font(font_medium(12.5))
@@ -1479,7 +1519,7 @@ impl KindleExtractorApp {
                         }
                     });
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("번역 제목")
                             .font(font_medium(12.5))
@@ -1499,6 +1539,7 @@ impl KindleExtractorApp {
 
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if action_button(ui, "me_cancel", true, ButtonVariant::Ghost, "취소")
                                 .clicked()
@@ -1548,30 +1589,35 @@ impl KindleExtractorApp {
             }
         }
 
-        // Notice modal
+        // Notice modal (compact auto-sized, matching rust_app)
         if let Some((title, msg)) = self.notice_modal.clone() {
-            let mut close = false;
+            let mut close = esc_pressed;
             egui::Window::new(&title)
                 .collapsible(false)
                 .resizable(false)
+                .auto_sized()
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(400.0, 150.0))
                 .frame(
                     Frame::new()
                         .fill(BG_CARD)
                         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                         .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(18)),
+                        .inner_margin(Margin::same(16)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(&msg).size(13.0).color(TEXT_PRIMARY));
-                    ui.add_space(16.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if action_button(ui, "notice_ok", true, ButtonVariant::Primary, "확인")
-                            .clicked()
-                        {
-                            close = true;
-                        }
+                    ui.set_min_width(280.0);
+                    ui.set_max_width(380.0);
+                    ui.add(egui::Label::new(RichText::new(&msg).size(12.5).color(TEXT_PRIMARY)).wrap());
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, "notice_ok", true, ButtonVariant::Primary, "확인")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
                     });
                 });
             if close {
@@ -1579,46 +1625,42 @@ impl KindleExtractorApp {
             }
         }
 
-        // Close confirm modal
+        // Close confirm modal (compact auto-sized, matching rust_app)
         if self.close_confirm_open {
+            let mut close_dialog = esc_pressed;
             egui::Window::new("종료 확인")
                 .collapsible(false)
                 .resizable(false)
+                .auto_sized()
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .fixed_size(Vec2::new(380.0, 140.0))
                 .frame(
                     Frame::new()
                         .fill(BG_CARD)
                         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                         .corner_radius(CornerRadius::same(RADIUS_CARD))
-                        .inner_margin(Margin::same(18)),
+                        .inner_margin(Margin::same(16)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("진행 중인 작업이 있습니다. 중단하고 종료하시겠습니까?")
-                            .size(13.0)
-                            .color(TEXT_PRIMARY),
+                    ui.set_min_width(290.0);
+                    ui.set_max_width(360.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("진행 중인 작업이 있습니다. 중단하고 종료할까요?")
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .wrap(),
                     );
-                    ui.add_space(16.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
+                        ui.set_height(CONTROL_HEIGHT);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(
-                                ui,
-                                "cls_cancel",
-                                true,
-                                ButtonVariant::Secondary,
-                                "계속 진행",
-                            )
-                            .clicked()
-                            {
-                                self.close_confirm_open = false;
-                            }
                             if action_button(
                                 ui,
                                 "cls_force",
                                 true,
                                 ButtonVariant::Danger,
-                                "중단 후 종료",
+                                "종료",
                             )
                             .clicked()
                             {
@@ -1630,12 +1672,26 @@ impl KindleExtractorApp {
                                 }
                                 self.stop_metadata_workers();
                                 self.persist_config();
-                                self.close_confirm_open = false;
+                                close_dialog = true;
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            if action_button(
+                                ui,
+                                "cls_cancel",
+                                true,
+                                ButtonVariant::Secondary,
+                                "취소",
+                            )
+                            .clicked()
+                            {
+                                close_dialog = true;
                             }
                         });
                     });
                 });
+            if close_dialog {
+                self.close_confirm_open = false;
+            }
         }
     }
 }

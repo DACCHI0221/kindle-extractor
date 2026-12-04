@@ -260,6 +260,7 @@ pub enum WorkerEvent {
         key: String,
         result: Result<(), String>,
     },
+    ApiKeyVerificationDone,
     RemoteModelsFetched(Result<Vec<ModelItem>, String>),
 
     // Updater & remote engines

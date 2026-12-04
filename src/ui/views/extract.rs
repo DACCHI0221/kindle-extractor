@@ -104,13 +104,18 @@ pub fn render_extract_view(ui: &mut Ui, state: ExtractViewState<'_>) -> Vec<Extr
             }
 
             let selected_count = state.books.iter().filter(|b| b.selected).count();
-            if state.is_extracting {
+            if state.is_extracting || state.is_converting {
+                let cancel_label = if state.is_converting {
+                    "변환 중단"
+                } else {
+                    "추출 중단"
+                };
                 if action_button(
                     ui,
                     "ext_cancel",
                     true,
                     ButtonVariant::Danger,
-                    "추출 중단",
+                    cancel_label,
                 )
                 .clicked()
                 {

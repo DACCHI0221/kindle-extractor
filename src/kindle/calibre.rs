@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -221,6 +222,11 @@ pub async fn run_calibre_conversion(
         ),
     ));
 
+    let mut book_by_folder: HashMap<String, BookEntry> = HashMap::new();
+    for b in selected_books {
+        book_by_folder.insert(b.folder_name.clone(), b);
+    }
+
     let target_dir = target_folder_dir();
     let mut kfx_files: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = fs::read_dir(&target_dir) {
@@ -231,7 +237,13 @@ pub async fn run_calibre_conversion(
                     if name.to_ascii_lowercase().ends_with(".kfx-zip")
                         && fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
                     {
-                        kfx_files.push(p);
+                        let stem = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if book_by_folder.is_empty() || book_by_folder.contains_key(stem) {
+                            kfx_files.push(p);
+                        }
                     }
                 }
             }
@@ -244,11 +256,6 @@ pub async fn run_calibre_conversion(
             converted_count: 0,
         });
         return;
-    }
-
-    let mut book_by_folder: HashMap<String, BookEntry> = HashMap::new();
-    for b in selected_books {
-        book_by_folder.insert(b.folder_name.clone(), b);
     }
 
     let mut style_msg = format!(
@@ -323,6 +330,14 @@ pub async fn run_calibre_conversion(
             }
         };
 
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
         let start = Instant::now();
         let timeout = Duration::from_secs(600);
         let mut timed_out = false;
@@ -352,6 +367,12 @@ pub async fn run_calibre_conversion(
             }
         }
 
+        let err_msg = if let Some(h) = stderr_handle {
+            h.await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         if status_ok && output_file.is_file() {
             converted_count += 1;
             let _ = tx.send(WorkerEvent::Log(
@@ -365,10 +386,6 @@ pub async fn run_calibre_conversion(
                 ),
             ));
         } else if !timed_out && !cancel.load(Ordering::Relaxed) {
-            let output = child.wait_with_output().await.ok();
-            let err_msg = output
-                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                .unwrap_or_default();
             let _ = tx.send(WorkerEvent::Log(
                 LogLevel::Warning,
                 format!("[경고] 변환 실패 ({stem}): {err_msg}"),
