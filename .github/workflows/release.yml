@@ -1,0 +1,49 @@
+name: Release Windows Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Prepare release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release_pkg | Out-Null
+          Copy-Item target/release/kindle-extractor.exe release_pkg/kindle-extractor.exe
+          Copy-Item "dist/실행 파일.bat" "release_pkg/실행 파일.bat"
+          Copy-Item "dist/사용법.txt" "release_pkg/사용법.txt"
+          $hash = (Get-FileHash release_pkg/kindle-extractor.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  kindle-extractor.exe" | Set-Content -Encoding ascii release_pkg/checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_pkg/kindle-extractor.exe
+            release_pkg/checksums.txt
+            release_pkg/실행 파일.bat
+            release_pkg/사용법.txt
+          generate_release_notes: true
