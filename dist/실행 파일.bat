@@ -65,8 +65,12 @@ if "%EXIT_CODE%"=="42" (
             echo [오류] 업데이트 교체에 실패했습니다. 기존 버전으로 복구합니다.
             pause
         )
-        goto :launch_app
+    ) else (
+        echo.
+        echo [재시작] 업데이트 적용을 위해 프로그램을 다시 실행합니다...
+        timeout /t 1 /nobreak >nul
     )
+    goto :launch_app
 )
 
 if not "%EXIT_CODE%"=="0" (

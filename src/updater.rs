@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -270,6 +270,10 @@ where
     Ok(target_path)
 }
 
+pub(crate) fn build_bat_apply_update_raw_arg(bat_path: &Path) -> String {
+    format!("/C \"\"{}\" --apply-update\"", bat_path.display())
+}
+
 pub fn apply_staged_update_and_exit() -> ! {
     let launched_by_bat = std::env::var("KINDLE_EXTRACTOR_LAUNCHER").as_deref() == Ok("1");
     if launched_by_bat {
@@ -278,8 +282,49 @@ pub fn apply_staged_update_and_exit() -> ! {
 
     let bat_path = resolve_portable_root().join("실행 파일.bat");
     if bat_path.is_file() {
-        let cmd_arg = format!("\"{}\" --apply-update", bat_path.display());
-        let _ = Command::new("cmd").args(["/C", &cmd_arg]).spawn();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let raw = build_bat_apply_update_raw_arg(&bat_path);
+            let _ = Command::new("cmd").raw_arg(raw).spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let cmd_arg = format!("\"{}\" --apply-update", bat_path.display());
+            let _ = Command::new("cmd").args(["/C", &cmd_arg]).spawn();
+        }
+    } else {
+        #[cfg(windows)]
+        if let Ok(current_exe) = std::env::current_exe() {
+            let staged = staged_update_path();
+            let _ = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Start-Sleep -Seconds 1; Move-Item -Force $env:KE_NEW $env:KE_CUR; Start-Process -FilePath $env:KE_CUR",
+                ])
+                .env("KE_NEW", &staged)
+                .env("KE_CUR", &current_exe)
+                .spawn();
+        }
+    }
+    std::process::exit(0);
+}
+
+pub fn restart_app_and_exit() -> ! {
+    if let Ok(exe) = std::env::current_exe() {
+        if Command::new(&exe)
+            .env_remove("KINDLE_EXTRACTOR_LAUNCHER")
+            .spawn()
+            .is_ok()
+        {
+            std::process::exit(0);
+        }
+    }
+    if std::env::var("KINDLE_EXTRACTOR_LAUNCHER").as_deref() == Ok("1") {
+        std::process::exit(UPDATE_EXIT_CODE);
     }
     std::process::exit(0);
 }
@@ -725,5 +770,14 @@ mod tests {
         assert_eq!(missing_all.len(), 2);
         assert_eq!(missing_all[0].version_label, "MS 1.1.6000");
         assert_eq!(missing_all[1].version_label, "MS 1.1.5634");
+    }
+
+    #[test]
+    fn test_build_bat_apply_update_raw_arg() {
+        let path = Path::new(r"C:\Users\Test User\킨들 추출\실행 파일.bat");
+        assert_eq!(
+            build_bat_apply_update_raw_arg(path),
+            r#"/C ""C:\Users\Test User\킨들 추출\실행 파일.bat" --apply-update""#
+        );
     }
 }

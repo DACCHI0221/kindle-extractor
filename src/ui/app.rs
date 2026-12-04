@@ -41,7 +41,7 @@ use crate::ui::win_drop::collect_supported_image_source_files;
 use crate::updater::{
     apply_staged_update_and_exit, download_missing_engines, download_update, fetch_releases,
     fetch_remote_engines, fetch_remote_models, find_missing_remote_engines,
-    merge_remote_model_items,
+    merge_remote_model_items, restart_app_and_exit,
 };
 use chrono::Local;
 use egui::{
@@ -936,11 +936,22 @@ impl KindleExtractorApp {
                         Ok(_) => {
                             self.update_ready_to_apply = true;
                             self.download_progress = 1.0;
-                            self.push_log(
-                                LogLevel::Success,
-                                "업데이트 다운로드 및 검증 완료. 재실행하여 적용할 수 있습니다."
-                                    .to_string(),
-                            );
+                            if self.is_busy() || self.is_syncing_engines {
+                                self.push_log(
+                                    LogLevel::Success,
+                                    "업데이트 다운로드 및 검증 완료. 진행 중인 작업이 끝나면 [재실행하여 적용]을 눌러주세요."
+                                        .to_string(),
+                                );
+                            } else {
+                                self.push_log(
+                                    LogLevel::Success,
+                                    "업데이트 다운로드 및 검증 완료. 새 버전 적용을 위해 재시작합니다..."
+                                        .to_string(),
+                                );
+                                self.stop_metadata_workers();
+                                self.persist_config();
+                                apply_staged_update_and_exit();
+                            }
                         }
                         Err(e) => {
                             self.update_error = Some(e.clone());
@@ -995,6 +1006,25 @@ impl KindleExtractorApp {
                                                 "선택된 DeDRM 엔진을 최신 버전({newest})으로 전환했습니다."
                                             ),
                                         );
+                                    }
+                                }
+                                if self.is_busy() || self.is_downloading_update {
+                                    self.push_log(
+                                        LogLevel::Info,
+                                        "진행 중인 작업이 끝난 뒤 프로그램을 재시작하면 새 엔진이 완전히 반영됩니다."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    self.push_log(
+                                        LogLevel::Info,
+                                        "새 엔진 적용을 위해 프로그램을 재시작합니다...".to_string(),
+                                    );
+                                    self.stop_metadata_workers();
+                                    self.persist_config();
+                                    if self.update_ready_to_apply {
+                                        apply_staged_update_and_exit();
+                                    } else {
+                                        restart_app_and_exit();
                                     }
                                 }
                             }
