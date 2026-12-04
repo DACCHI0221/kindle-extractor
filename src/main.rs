@@ -94,7 +94,7 @@ fn main() -> eframe::Result<()> {
             .with_maximize_button(false)
             .with_decorations(false)
             .with_icon(build_app_icon())
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(cfg!(not(windows))),
         ..Default::default()
     };
 

@@ -35,6 +35,9 @@ use crate::ui::views::images::{render_images_view, ImagesAction, ImagesViewState
 use crate::ui::views::settings::{
     render_settings_view, SettingsAction, SettingsSubTab, SettingsViewState,
 };
+#[cfg(windows)]
+use crate::ui::win_drop::install_win32_file_drop;
+use crate::ui::win_drop::collect_supported_image_source_files;
 use crate::updater::{
     apply_staged_update_and_exit, download_missing_engines, download_update, fetch_releases,
     fetch_remote_engines, fetch_remote_models, find_missing_remote_engines,
@@ -49,7 +52,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
@@ -115,6 +118,8 @@ pub struct KindleExtractorApp {
     is_extracting_images: bool,
     image_progress: f32,
     image_cancel: Option<Arc<AtomicBool>>,
+    win_dropped_files: Arc<Mutex<Vec<PathBuf>>>,
+    win_drop_installed: bool,
 
     // Settings UI state
     new_api_key_input: String,
@@ -179,6 +184,13 @@ impl KindleExtractorApp {
             Local::now().format("%Y%m%d_%H%M%S")
         ));
 
+        let win_dropped_files = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(windows)]
+        let win_drop_installed =
+            install_win32_file_drop(cc, cc.egui_ctx.clone(), win_dropped_files.clone());
+        #[cfg(not(windows))]
+        let win_drop_installed = false;
+
         Self {
             rt,
             tx,
@@ -217,6 +229,8 @@ impl KindleExtractorApp {
             is_extracting_images: false,
             image_progress: 0.0,
             image_cancel: None,
+            win_dropped_files,
+            win_drop_installed,
             new_api_key_input: String::new(),
             show_api_keys: false,
             dragging_model_idx: None,
@@ -533,14 +547,10 @@ impl KindleExtractorApp {
     }
 
     fn add_image_files(&mut self, paths: Vec<PathBuf>) {
+        let candidates = collect_supported_image_source_files(&paths);
         let mut added = 0usize;
-        for p in paths {
-            let valid = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "docx"))
-                .unwrap_or(false);
-            if valid && p.is_file() && !self.image_queue.contains(&p) {
+        for p in candidates {
+            if !self.image_queue.contains(&p) {
                 self.image_queue.push(p);
                 added += 1;
             }
@@ -549,6 +559,12 @@ impl KindleExtractorApp {
             self.push_log(
                 LogLevel::Info,
                 format!("{added}개의 파일이 이미지 추출 목록에 추가되었습니다."),
+            );
+        } else if !paths.is_empty() {
+            self.push_log(
+                LogLevel::Info,
+                "추가할 수 있는 새 PDF/DOCX 파일이 없습니다 (이미 등록되었거나 미지원 형식)."
+                    .to_string(),
             );
         }
     }
@@ -1730,7 +1746,15 @@ impl KindleExtractorApp {
 }
 
 impl eframe::App for KindleExtractorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if !self.win_drop_installed {
+            self.win_drop_installed =
+                install_win32_file_drop(frame, ctx.clone(), self.win_dropped_files.clone());
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
+
         if !self.startup_triggered {
             self.startup_triggered = true;
             self.run_startup_sequence(ctx);
@@ -1743,15 +1767,20 @@ impl eframe::App for KindleExtractorApp {
             self.close_confirm_open = true;
         }
 
-        // Handle dropped files on Images tab
+        // Handle dropped files on Images tab (Win32 WM_DROPFILES + winit fallback)
         let hovered_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+        let mut dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
                 .iter()
                 .filter_map(|df| df.path.clone())
                 .collect()
         });
+        if let Ok(mut queue) = self.win_dropped_files.lock() {
+            if !queue.is_empty() {
+                dropped_paths.extend(queue.drain(..));
+            }
+        }
         if !dropped_paths.is_empty() {
             self.add_image_files(dropped_paths);
             if self.active_tab != MainView::Images {

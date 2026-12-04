@@ -1,6 +1,6 @@
 [package]
 name = "kindle-extractor"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "Windows Kindle extractor, Calibre converter, and PDF/DOCX image extractor"
 
@@ -32,6 +32,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 winreg = "0.55"
 
 [profile.release]
