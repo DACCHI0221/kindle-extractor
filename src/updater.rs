@@ -555,6 +555,16 @@ pub async fn fetch_remote_engines() -> Result<Vec<RemoteEngineInfo>, String> {
     Ok(list)
 }
 
+pub fn find_missing_remote_engines<'a>(
+    remote: &'a [RemoteEngineInfo],
+    local_labels: &[String],
+) -> Vec<&'a RemoteEngineInfo> {
+    remote
+        .iter()
+        .filter(|r| !local_labels.contains(&r.version_label))
+        .collect()
+}
+
 pub async fn download_missing_engines(
     engines: Vec<RemoteEngineInfo>,
     tx: UnboundedSender<WorkerEvent>,
@@ -683,5 +693,37 @@ mod tests {
         assert!(is_engine_exe_name("ms_kindle_1025218.EXE"));
         assert!(!is_engine_exe_name("kindle-extractor.exe"));
         assert!(!is_engine_exe_name("MS_KINDLE_115634.txt"));
+    }
+
+    #[test]
+    fn test_find_missing_remote_engines() {
+        let remote = vec![
+            RemoteEngineInfo {
+                filename: "MS_KINDLE_116000.exe".to_string(),
+                version_label: "MS 1.1.6000".to_string(),
+                download_url: "https://example.invalid/116000.exe".to_string(),
+                size: 100,
+            },
+            RemoteEngineInfo {
+                filename: "MS_KINDLE_115634.exe".to_string(),
+                version_label: "MS 1.1.5634".to_string(),
+                download_url: "https://example.invalid/115634.exe".to_string(),
+                size: 100,
+            },
+        ];
+
+        let all_local = vec!["MS 1.1.6000".to_string(), "MS 1.1.5634".to_string()];
+        assert!(find_missing_remote_engines(&remote, &all_local).is_empty());
+
+        let old_local = vec!["MS 1.1.5634".to_string()];
+        let missing = find_missing_remote_engines(&remote, &old_local);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].version_label, "MS 1.1.6000");
+
+        let empty_local: Vec<String> = Vec::new();
+        let missing_all = find_missing_remote_engines(&remote, &empty_local);
+        assert_eq!(missing_all.len(), 2);
+        assert_eq!(missing_all[0].version_label, "MS 1.1.6000");
+        assert_eq!(missing_all[1].version_label, "MS 1.1.5634");
     }
 }

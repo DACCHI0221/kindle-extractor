@@ -5,7 +5,7 @@ use crate::ui::theme::{
     CONTROL_HEIGHT, ERROR, HAIRLINE_SOLID, RADIUS_PILL, SUCCESS, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
-use crate::updater::EMBEDDED_CHANGELOG;
+use crate::updater::{find_missing_remote_engines, EMBEDDED_CHANGELOG};
 use egui::{CornerRadius, Frame, Margin, OpenUrl, RichText, Stroke, Ui};
 
 pub struct ChangelogViewState<'a> {
@@ -169,11 +169,8 @@ pub fn render_changelog_view(
 
     // 2. Remote DeDRM Engine Sync card (buttons cleanly placed in header row)
     section_surface(ui, "", |ui| {
-        let missing_count = state
-            .remote_engines
-            .iter()
-            .filter(|r| !state.local_engines.contains(&r.version_label))
-            .count();
+        let missing_count =
+            find_missing_remote_engines(state.remote_engines, state.local_engines).len();
 
         ui.horizontal(|ui| {
             ui.set_height(CONTROL_HEIGHT);

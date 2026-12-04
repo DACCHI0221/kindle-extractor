@@ -10,7 +10,7 @@ use crate::kindle::amazon::run_amazon_title_scraper;
 use crate::kindle::calibre::{detect_calibre_convert, run_calibre_conversion};
 use crate::kindle::detect::{
     detect_kindle_folder, get_exe_path_by_version, is_ms_store_kindle_path,
-    manage_supported_versions,
+    manage_supported_versions, version_sort_key,
 };
 use crate::kindle::extractor::run_extraction;
 use crate::kindle::scanner::scan_kindle_books;
@@ -37,7 +37,8 @@ use crate::ui::views::settings::{
 };
 use crate::updater::{
     apply_staged_update_and_exit, download_missing_engines, download_update, fetch_releases,
-    fetch_remote_engines, fetch_remote_models, merge_remote_model_items,
+    fetch_remote_engines, fetch_remote_models, find_missing_remote_engines,
+    merge_remote_model_items,
 };
 use chrono::Local;
 use egui::{
@@ -137,6 +138,7 @@ pub struct KindleExtractorApp {
     update_error: Option<String>,
 
     remote_engines: Vec<RemoteEngineInfo>,
+    engine_banner_dismissed: bool,
     is_checking_engines: bool,
     is_syncing_engines: bool,
     engines_error: Option<String>,
@@ -233,6 +235,7 @@ impl KindleExtractorApp {
             releases: Vec::new(),
             update_error: None,
             remote_engines: Vec::new(),
+            engine_banner_dismissed: false,
             is_checking_engines: false,
             is_syncing_engines: false,
             engines_error: None,
@@ -357,6 +360,10 @@ impl KindleExtractorApp {
             }
             self.start_scan(ctx);
         }
+    }
+
+    fn missing_remote_engines(&self) -> Vec<&RemoteEngineInfo> {
+        find_missing_remote_engines(&self.remote_engines, &self.supported_versions)
     }
 
     fn refresh_local_engines(&mut self) {
@@ -670,6 +677,7 @@ impl KindleExtractorApp {
         }
         self.is_checking_engines = true;
         self.engines_error = None;
+        self.engine_banner_dismissed = false;
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
         self.rt.spawn(async move {
@@ -929,6 +937,15 @@ impl KindleExtractorApp {
                     match res {
                         Ok(list) => {
                             self.remote_engines = list;
+                            let missing = self.missing_remote_engines().len();
+                            if missing > 0 {
+                                self.push_log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "[안내] 새 DeDRM 엔진 {missing}개가 있습니다. 상단 배너 또는 [업데이트] 탭에서 받을 수 있습니다."
+                                    ),
+                                );
+                            }
                         }
                         Err(e) => {
                             self.engines_error = Some(e);
@@ -950,6 +967,20 @@ impl KindleExtractorApp {
                                     LogLevel::Success,
                                     format!("신규 DeDRM 엔진 {}개 설치 완료", downloaded.len()),
                                 );
+                                if let Some(newest) = self.supported_versions.first().cloned() {
+                                    if version_sort_key(&newest)
+                                        > version_sort_key(&self.config.kindle_version)
+                                    {
+                                        self.config.kindle_version = newest.clone();
+                                        self.persist_config();
+                                        self.push_log(
+                                            LogLevel::Info,
+                                            format!(
+                                                "선택된 DeDRM 엔진을 최신 버전({newest})으로 전환했습니다."
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -1151,7 +1182,9 @@ impl KindleExtractorApp {
                     .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ctx, |ui| {
-                let has_update_dot = self.latest_is_newer || self.update_ready_to_apply;
+                let has_update_dot = self.latest_is_newer
+                    || self.update_ready_to_apply
+                    || !self.missing_remote_engines().is_empty();
                 let items = [
                     (MainView::Extract, "킨들 추출", false),
                     (MainView::Images, "이미지 추출", false),
@@ -1824,6 +1857,80 @@ impl eframe::App for KindleExtractorApp {
                                             "변경 내역",
                                         )
                                         .clicked()
+                                        {
+                                            self.switch_tab(MainView::Changelog);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Remote DeDRM engine notification banner
+                let (missing_engine_count, latest_missing_label) = {
+                    let missing = self.missing_remote_engines();
+                    let label = missing
+                        .first()
+                        .map(|e| e.version_label.clone())
+                        .unwrap_or_default();
+                    (missing.len(), label)
+                };
+                if missing_engine_count > 0 && !self.engine_banner_dismissed {
+                    let msg = if missing_engine_count == 1 {
+                        format!("새 DeDRM 엔진 {latest_missing_label} 을 받을 수 있습니다")
+                    } else {
+                        format!(
+                            "새 DeDRM 엔진 {missing_engine_count}개 ({latest_missing_label} 외)를 받을 수 있습니다"
+                        )
+                    };
+                    Frame::new()
+                        .fill(ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE_SOLID))
+                        .corner_radius(CornerRadius::same(RADIUS_CONTROL))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                status_dot_label(ui, &msg, ACCENT, TEXT_PRIMARY);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(
+                                            ui,
+                                            "eng_bn_close",
+                                            true,
+                                            ButtonVariant::Ghost,
+                                            "닫기",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.engine_banner_dismissed = true;
+                                        }
+                                        if action_button(
+                                            ui,
+                                            "eng_bn_sync",
+                                            !self.is_syncing_engines && !self.is_checking_engines,
+                                            ButtonVariant::Primary,
+                                            if self.is_syncing_engines {
+                                                "다운로드 중..."
+                                            } else {
+                                                "지금 받기"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.sync_missing_engines(ctx);
+                                        }
+                                        if self.active_tab != MainView::Changelog
+                                            && action_button(
+                                                ui,
+                                                "eng_bn_detail",
+                                                true,
+                                                ButtonVariant::Secondary,
+                                                "상세 보기",
+                                            )
+                                            .clicked()
                                         {
                                             self.switch_tab(MainView::Changelog);
                                         }
