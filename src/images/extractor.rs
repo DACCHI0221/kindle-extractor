@@ -1,8 +1,9 @@
 use crate::models::{LogLevel, WorkerEvent};
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use image::{ColorType, ImageEncoder};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
@@ -231,6 +232,53 @@ fn encode_png_file(path: &Path, width: u32, height: u32, color: ColorType, data:
         .map_err(|e| format!("PNG 인코딩 실패: {e}"))
 }
 
+fn decode_flate_bytes(data: &[u8]) -> Option<Vec<u8>> {
+    let mut z = ZlibDecoder::new(data);
+    let mut out = Vec::new();
+    if z.read_to_end(&mut out).is_ok() && !out.is_empty() {
+        return Some(out);
+    }
+    let mut d = DeflateDecoder::new(data);
+    let mut out2 = Vec::new();
+    if d.read_to_end(&mut out2).is_ok() && !out2.is_empty() {
+        return Some(out2);
+    }
+    None
+}
+
+fn try_decode_chained_image_stream(stream: &Stream, filters: &[String]) -> Option<Vec<u8>> {
+    if filters.len() <= 1 {
+        return Some(stream.content.clone());
+    }
+    let prefix = &filters[..filters.len() - 1];
+    if prefix.iter().all(|f| f == "FlateDecode") {
+        let mut buf = stream.content.clone();
+        for _ in prefix {
+            buf = decode_flate_bytes(&buf)?;
+        }
+        return Some(buf);
+    }
+    None
+}
+
+fn unpack_1bit_gray_rows(raw: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w.div_ceil(8);
+    if raw.len() < stride.saturating_mul(h) {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(w.saturating_mul(h));
+    for y in 0..h {
+        let row = &raw[y * stride..(y + 1) * stride];
+        for x in 0..w {
+            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
+            pixels.push(if bit == 0 { 0 } else { 255 });
+        }
+    }
+    Some(pixels)
+}
+
 fn try_extract_pdf_image_stream(
     doc: &Document,
     stream: &Stream,
@@ -240,15 +288,21 @@ fn try_extract_pdf_image_stream(
     let filters = get_filters(doc, &stream.dict);
     let last_filter = filters.last().map(String::as_str).unwrap_or("");
 
-    // Direct JPEG / JP2 streams
+    // Direct or Flate-wrapped JPEG / JP2 streams
     if last_filter == "DCTDecode" {
+        let bytes = try_decode_chained_image_stream(stream, &filters).ok_or_else(|| {
+            format!("지원되지 않는 복합 DCTDecode 필터: {:?}", filters)
+        })?;
         let out_path = save_dir.join(format!("image_{next_index}.jpg"));
-        fs::write(&out_path, &stream.content).map_err(|e| format!("JPG 저장 실패: {e}"))?;
+        fs::write(&out_path, &bytes).map_err(|e| format!("JPG 저장 실패: {e}"))?;
         return Ok(Some(out_path));
     }
     if last_filter == "JPXDecode" {
+        let bytes = try_decode_chained_image_stream(stream, &filters).ok_or_else(|| {
+            format!("지원되지 않는 복합 JPXDecode 필터: {:?}", filters)
+        })?;
         let out_path = save_dir.join(format!("image_{next_index}.jp2"));
-        fs::write(&out_path, &stream.content).map_err(|e| format!("JP2 저장 실패: {e}"))?;
+        fs::write(&out_path, &bytes).map_err(|e| format!("JP2 저장 실패: {e}"))?;
         return Ok(Some(out_path));
     }
 
@@ -256,13 +310,21 @@ fn try_extract_pdf_image_stream(
     let width = dict_u32(doc, &stream.dict, b"Width").ok_or("Width 누락")?;
     let height = dict_u32(doc, &stream.dict, b"Height").ok_or("Height 누락")?;
     let bpc = dict_u32(doc, &stream.dict, b"BitsPerComponent").unwrap_or(8);
-    if width == 0 || height == 0 || bpc != 8 {
+    if width == 0 || height == 0 || (bpc != 8 && bpc != 1) {
         return Err(format!("지원되지 않는 픽셀 포맷 ({width}x{height}, {bpc}bpc)"));
     }
 
     let raw = decompress_pdf_stream(stream).ok_or_else(|| {
         format!("지원되지 않는 압축 필터: {:?}", filters)
     })?;
+
+    if bpc == 1 {
+        let pixels = unpack_1bit_gray_rows(&raw, width, height)
+            .ok_or_else(|| "1-bit 이미지 버퍼 크기 부족".to_string())?;
+        let out_path = save_dir.join(format!("image_{next_index}.png"));
+        encode_png_file(&out_path, width, height, ColorType::L8, &pixels)?;
+        return Ok(Some(out_path));
+    }
 
     let cs = resolve_color_space(doc, &stream.dict).unwrap_or(PdfColorSpace::Rgb);
     let px_count = (width as usize).saturating_mul(height as usize);
@@ -446,6 +508,142 @@ fn collect_xobjects_from_resources(
     }
 }
 
+fn collect_page_tree_node(
+    doc: &Document,
+    node_id: ObjectId,
+    visited: &mut HashSet<ObjectId>,
+    pages: &mut Vec<ObjectId>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    let Ok(dict) = doc.get_dictionary(node_id) else {
+        return;
+    };
+
+    let is_pages_type = dict
+        .get(b"Type")
+        .ok()
+        .and_then(|o| resolve_object(doc, o))
+        .and_then(|o| o.as_name().ok())
+        == Some(b"Pages");
+
+    if let Ok(kids_obj) = dict.get(b"Kids") {
+        if let Some(Object::Array(kids)) = resolve_object(doc, kids_obj) {
+            for kid in kids {
+                if let Ok(kid_id) = kid.as_reference() {
+                    collect_page_tree_node(doc, kid_id, visited, pages);
+                }
+            }
+            return;
+        }
+    }
+
+    if !is_pages_type {
+        pages.push(node_id);
+    }
+}
+
+fn collect_page_ids(doc: &Document) -> Vec<ObjectId> {
+    let mut pages = Vec::new();
+    let Ok(catalog) = doc.catalog() else {
+        return pages;
+    };
+    let Ok(pages_obj) = catalog.get(b"Pages") else {
+        return pages;
+    };
+    let Ok(pages_root_id) = pages_obj.as_reference() else {
+        return pages;
+    };
+    let mut visited = HashSet::new();
+    collect_page_tree_node(doc, pages_root_id, &mut visited, &mut pages);
+    pages
+}
+
+fn collect_page_resource_dicts<'a>(doc: &'a Document, page_id: ObjectId) -> Vec<&'a Dictionary> {
+    let mut out = Vec::new();
+    let mut seen_res_ptrs = HashSet::new();
+    let mut visited_nodes = HashSet::new();
+    let mut current = Some(page_id);
+
+    while let Some(node_id) = current {
+        if !visited_nodes.insert(node_id) {
+            break;
+        }
+        let Ok(node_dict) = doc.get_dictionary(node_id) else {
+            break;
+        };
+        if let Ok(res_obj) = node_dict.get(b"Resources") {
+            if let Some(res_dict) = resolve_dict(doc, res_obj) {
+                let ptr = res_dict as *const Dictionary as usize;
+                if seen_res_ptrs.insert(ptr) {
+                    out.push(res_dict);
+                }
+            }
+        }
+        current = node_dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|p| p.as_reference().ok());
+    }
+
+    out
+}
+
+fn collect_fallback_image_objects(
+    doc: &Document,
+    save_dir: &Path,
+    seen_ids: &mut HashSet<ObjectId>,
+    img_count: &mut usize,
+    tx: &UnboundedSender<WorkerEvent>,
+    cancel: &AtomicBool,
+) {
+    let mut mask_ids = HashSet::new();
+    for obj in doc.objects.values() {
+        if let Object::Stream(stream) = obj {
+            for key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+                if let Ok(Object::Reference(id)) = stream.dict.get(key) {
+                    mask_ids.insert(*id);
+                }
+            }
+        }
+    }
+
+    let ordered_ids: BTreeSet<ObjectId> = doc.objects.keys().copied().collect();
+    for obj_id in ordered_ids {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if mask_ids.contains(&obj_id) || !seen_ids.insert(obj_id) {
+            continue;
+        }
+        let Some(Object::Stream(stream)) = doc.objects.get(&obj_id) else {
+            continue;
+        };
+        let subtype = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|o| resolve_object(doc, o))
+            .and_then(|o| o.as_name().ok())
+            .unwrap_or(b"");
+        if subtype == b"Image" {
+            match try_extract_pdf_image_stream(doc, stream, save_dir, *img_count + 1) {
+                Ok(Some(_path)) => {
+                    *img_count += 1;
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    let _ = tx.send(WorkerEvent::Log(
+                        LogLevel::Debug,
+                        format!("  └ 일부 이미지 스킵 ({:?}): {reason}", obj_id),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn extract_from_pdf(
     file_path: &Path,
     output_root: &Path,
@@ -463,21 +661,32 @@ fn extract_from_pdf(
     let mut seen_ids = HashSet::new();
     let mut img_count = 0usize;
 
-    let pages = doc.get_pages();
-    for (_page_num, page_id) in pages {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        if let Ok((Some(res_dict), _)) = doc.get_page_resources(page_id) {
-            collect_xobjects_from_resources(
-                &doc,
-                res_dict,
-                &save_dir,
-                &mut seen_ids,
-                &mut img_count,
-                tx,
-                cancel,
-            );
+    let pages = collect_page_ids(&doc);
+    if pages.is_empty() {
+        collect_fallback_image_objects(
+            &doc,
+            &save_dir,
+            &mut seen_ids,
+            &mut img_count,
+            tx,
+            cancel,
+        );
+    } else {
+        for page_id in pages {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            for res_dict in collect_page_resource_dicts(&doc, page_id) {
+                collect_xobjects_from_resources(
+                    &doc,
+                    res_dict,
+                    &save_dir,
+                    &mut seen_ids,
+                    &mut img_count,
+                    tx,
+                    cancel,
+                );
+            }
         }
     }
 
@@ -615,6 +824,183 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(fs::read(out_dir.join("sample").join("image_1.jpg")).unwrap(), b"JPG1");
         assert_eq!(fs::read(out_dir.join("sample").join("image_2.png")).unwrap(), b"PNG2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_from_pdf_indirect_kids_and_resources() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use lopdf::dictionary;
+
+        let dir = std::env::temp_dir().join(format!("kindle_pdf_ind_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::with_version("1.4");
+
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9];
+        let jpg_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            fake_jpeg.clone(),
+        ));
+
+        let rgb_pixels = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&rgb_pixels).unwrap();
+        let compressed_rgb = enc.finish().unwrap();
+        let png_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "FlateDecode",
+            },
+            compressed_rgb,
+        ));
+
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "ImJpg" => jpg_id,
+                "ImRgb" => png_id,
+            }
+        });
+        let contents_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => res_id,
+            "Contents" => contents_id,
+        });
+        let kids_arr_id = doc.add_object(Object::Array(vec![page_id.into()]));
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1,
+                "Kids" => kids_arr_id,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let pdf_path = dir.join("indirect.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let out_dir = dir.join("out");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = AtomicBool::new(false);
+        let count = extract_from_pdf(&pdf_path, &out_dir, &tx, &cancel).unwrap();
+        assert_eq!(count, 2);
+
+        let extracted_files: Vec<PathBuf> = fs::read_dir(out_dir.join("indirect"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let jpg_out = extracted_files
+            .iter()
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("jpg"))
+            .expect("missing jpg");
+        let png_out = extracted_files
+            .iter()
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .expect("missing png");
+        assert_eq!(fs::read(jpg_out).unwrap(), fake_jpeg);
+        assert_eq!(&fs::read(png_out).unwrap()[..4], b"\x89PNG");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_from_pdf_nested_form_xobject() {
+        use lopdf::dictionary;
+
+        let dir = std::env::temp_dir().join(format!("kindle_pdf_form_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::with_version("1.4");
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            fake_jpeg.clone(),
+        ));
+        let form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "NestedImg" => img_id,
+                    }
+                },
+            },
+            b"/NestedImg Do".to_vec(),
+        ));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "Fm1" => form_id,
+                }
+            },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Count" => 1,
+                "Kids" => vec![page_id.into()],
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let pdf_path = dir.join("nested_form.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let out_dir = dir.join("out");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = AtomicBool::new(false);
+        let count = extract_from_pdf(&pdf_path, &out_dir, &tx, &cancel).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(out_dir.join("nested_form").join("image_1.jpg")).unwrap(),
+            fake_jpeg
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,9 @@
 # 업데이트 로그
 
+## v1.0.4
+- PDF의 `/Pages /Kids` 또는 페이지 `/Resources`가 간접 참조(indirect reference)인 경우(Calibre 변환 PDF 등) 이미지가 0장으로 나오던 문제 수정.
+- `FlateDecode`+`DCTDecode` 복합 필터와 1-bit 흑백 PDF 이미지 추출 지원 추가.
+
 ## v1.0.3
 - 관리자 권한 실행 환경(Windows UIPI)에서 탐색기 파일 드래그 앤 드롭이 차단되던 문제를 Win32 `WM_DROPFILES` 및 메시지 필터 허용 처리로 수정.
 - 이미지 추출 탭에 폴더를 드래그 앤 드롭해도 내부 PDF/DOCX 파일을 자동 수집하도록 지원.

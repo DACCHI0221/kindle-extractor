@@ -1,6 +1,6 @@
 [package]
 name = "kindle-extractor"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "Windows Kindle extractor, Calibre converter, and PDF/DOCX image extractor"
 
