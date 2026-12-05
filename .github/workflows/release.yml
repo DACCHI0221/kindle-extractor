@@ -38,6 +38,33 @@ jobs:
           $hash = (Get-FileHash release_pkg/kindle-extractor.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  kindle-extractor.exe" | Set-Content -Encoding ascii release_pkg/checksums.txt
 
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $lines = Get-Content -Path "CHANGELOG.md" -Encoding UTF8
+          $capture = $false
+          $body = New-Object System.Collections.Generic.List[string]
+          foreach ($line in $lines) {
+            if ($line -match "^##\s+$([regex]::Escape($tag))\s*$") {
+              $capture = $true
+              continue
+            }
+            if ($capture) {
+              if ($line -match '^##\s+') { break }
+              $body.Add($line)
+            }
+          }
+          $text = ($body -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($text)) {
+            $text = "$tag 릴리즈"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "release_pkg/release_notes.md"),
+            $text + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -46,4 +73,4 @@ jobs:
             release_pkg/checksums.txt
             release_pkg/실행 파일.bat
             release_pkg/사용법.txt
-          generate_release_notes: true
+          body_path: release_pkg/release_notes.md
